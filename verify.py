@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
 
-import sys, getopt, yaml, os, subprocess, shutil, re
-from dotenv import load_dotenv
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
 
-class bcolors:
-    HEADER = '\033[95m'
-    OKBLUE = '\033[94m'
-    OKCYAN = '\033[96m'
-    OKGREEN = '\033[92m'
-    WARNING = '\033[93m'
-    FAIL = '\033[91m'
-    ENDC = '\033[0m'
-    BOLD = '\033[1m'
-    UNDERLINE = '\033[4m'
+import yaml
+from dotenv import load_dotenv
 
 load_dotenv(os.getcwd() + '/.env')
 
@@ -72,108 +68,110 @@ def interpolate_env(value):
 
    return ENV_VAR_PATTERN.sub(replace, value)
 
-def main(argv):
-   dockerComposePath = ''
-   key = ''
-   ignoreTlog = False
 
-   cosign = shutil.which("cosign")
+def load_services(path):
+   if path is None:
+      candidates = ['docker-compose.yaml', 'docker-compose.yml', 'compose.yaml', 'compose.yml']
+      found = [name for name in candidates if os.path.exists(name)]
+      if len(found) != 1:
+         raise ValueError('Expected one Compose file in the current directory. Use --docker-compose to select a file.')
+      path = found[0]
 
-   if cosign is None:
-     print(bcolors.FAIL + "This script requires cosign. Please install it." + bcolors.ENDC)
-     sys.exit()
+   with open(path, encoding='utf-8') as compose_file:
+      compose = yaml.safe_load(compose_file)
+   if not isinstance(compose, dict) or not isinstance(compose.get('services'), dict):
+      raise ValueError('Expected a services mapping in the Compose file.')
+   return compose['services']
 
-   opts, args = getopt.getopt(argv,"hk:i",["docker-compose=","private-infrastructure "])
 
-   for opt, arg in opts:
-      if opt == '-h':
-         print(bcolors.OKBLUE + 'verify.py -k <key> --docker-compose=<docker-compose> --private-infrastructure ' + bcolors.ENDC)
-         sys.exit()
-      elif opt in '-k':
-         key = arg
-      elif opt in ("--docker-compose"):
-         dockerComposePath = arg
-      elif opt in ("--private-infrastructure "):
-         ignoreTlog = True
-
-   if key == '':
-     print(bcolors.WARNING + "Global key not specified. Will try to get key from docker-compose." + bcolors.ENDC)
-
-   if dockerComposePath != '':
-      try:
-         dockerCompose = open(dockerComposePath, 'r')
-      except Exception:
-         print(bcolors.FAIL + "Oops! Could not find docker-compose file at " + dockerComposePath + bcolors.ENDC)
-         sys.exit()
+def verify_service(service, global_key, private_infrastructure):
+   if not isinstance(service, dict):
+      raise ValueError('Expected a service definition.')
+   labels = service.get('labels') or []
+   if isinstance(labels, dict):
+      if 'cosign.verify' not in labels:
+         return None
+      label_key = labels['cosign.verify']
+   elif isinstance(labels, list):
+      label_key = next((label.partition('=')[2] for label in labels
+                        if isinstance(label, str) and label.startswith('cosign.verify=')), None)
+      if label_key is None:
+         return None
    else:
-      candidateFiles = ['docker-compose.yaml', 'docker-compose.yml', 'compose.yaml', 'compose.yml']
-      foundFiles = [f for f in candidateFiles if os.path.exists(f)]
+      raise ValueError('Expected a list or mapping of labels.')
 
-      if len(foundFiles) == 0:
-         print(bcolors.FAIL + "Oops! Could not find docker-compose file. Please specify path with --docker-compose=<path>" + bcolors.ENDC)
-         sys.exit()
-      elif len(foundFiles) > 1:
-         print(bcolors.FAIL + "Oops! Multiple docker-compose files found (" + ", ".join(foundFiles) + "). It's unclear which to use, please specify the file with --docker-compose=<path>" + bcolors.ENDC)
-         sys.exit()
+   key = global_key or label_key
+   if not isinstance(key, str) or not key or (not global_key and key == 'true'):
+      raise ValueError('Specify a verification key with -k or the cosign.verify label.')
+   image = service.get('image')
+   image = interpolate_env(image) if isinstance(image, str) else ''
+   if not image.strip():
+      raise ValueError('Expected an image reference.')
+   if '://' not in key and not (os.path.isfile(key) and os.access(key, os.R_OK)):
+      return 3, f'Public key file missing or unreadable: {key}'
 
-      dockerComposePath = foundFiles[0]
+   # Compose defaults to latest when the last path component has no tag.
+   if '@' not in image and ':' not in image.rsplit('/', 1)[-1]:
+      image += ':latest'
+   try:
+      result = subprocess.run(['oras', 'resolve', '--full-reference', '--', image],
+                              capture_output=True, text=True, errors='replace')
+   except OSError as err:
+      return 10, f'Failed to run ORAS: {err}'
+   if result.returncode:
+      return 10, f'Failed to resolve {image}: {result.stderr.strip()}'
+   reference = result.stdout.strip()
+   if not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', reference):
+      return 11, f'ORAS returned an invalid SHA-256 reference for {image}: {reference!r}'
+
+   command = ['cosign', 'verify']
+   if private_infrastructure:
+      command.append('--private-infrastructure')
+   command.extend(['--key', key, '--', reference])
+   try:
+      result = subprocess.run(command)
+   except OSError as err:
+      return 20, f'Failed to run Cosign: {err}'
+   if result.returncode:
+      return 20, f'Signature verification failed for {reference}'
+   return 0, f'Verified {reference}'
+
+
+def main(argv):
+   parser = argparse.ArgumentParser(description='Verify images selected by cosign.verify labels.')
+   parser.add_argument('-k', metavar='KEY', help='verification key for all selected services')
+   parser.add_argument('--docker-compose', metavar='FILE', help='Compose file to read')
+   parser.add_argument('-i', '--private-infrastructure', action='store_true')
+   args = parser.parse_args(argv)
+   for tool, code in [('oras', 4), ('cosign', 5)]:
+      if shutil.which(tool) is None:
+         print(f'{tool} not found in PATH. Please install {tool}.', file=sys.stderr)
+         return code
+
+   try:
+      services = load_services(args.docker_compose)
+   except (OSError, ValueError, yaml.YAMLError) as err:
+      print(err, file=sys.stderr)
+      return 2
+
+   first_failure = 0
+   checked = False
+   for name, service in services.items():
       try:
-         dockerCompose = open(dockerComposePath, 'r')
-      except Exception:
-         print(bcolors.FAIL + "Oops! Could not find docker-compose file at " + dockerComposePath + bcolors.ENDC)
-         sys.exit()
+         result = verify_service(service, args.k, args.private_infrastructure)
+      except ValueError as err:
+         result = 2, str(err)
+      if result is None:
+         continue
+      checked = True
+      code, message = result
+      print(f'{name}: {message}', file=sys.stderr if code else sys.stdout)
+      first_failure = first_failure or code
 
-   dockerComposeYaml = yaml.safe_load(dockerCompose)
+   if not checked:
+      print('No services selected for verification.')
+   return first_failure
 
-   eligibleServices = []
 
-   for service in dockerComposeYaml['services']:
-      if "labels" in dockerComposeYaml['services'][service]:
-         for label in dockerComposeYaml['services'][service]['labels']:
-            if "cosign.verify=" in label:
-               if key == '' and label[14:] != 'true':
-                 localKey = label[14:]
-               else:
-                 localKey = key
-
-               image = dockerComposeYaml['services'][service]['image']
-
-               try:
-                  interpolatedImage = interpolate_env(image)
-               except ValueError as err:
-                  print(bcolors.FAIL + "Oops! Service " + service + " image environment interpolation failed: " + str(err) + bcolors.ENDC)
-                  continue
-
-               eligibleServices.append({ 'service': service, 'image': interpolatedImage, 'key': localKey })
-
-   for eligibleService in eligibleServices:
-       if eligibleService['key'] == '':
-          print(bcolors.FAIL + "Oops! Service " + eligibleService['service'] + " has no key. Please specify global key with -k or use cosign.key= label." + bcolors.ENDC)
-          continue
-
-       try:
-          result = subprocess.run(['cosign', 'triangulate', eligibleService['image'], '--type=digest'], stdout=subprocess.PIPE, check=True)
-       except Exception:
-          print(bcolors.FAIL + "Oops! Service " + eligibleService['service'] + " returned non-zero exited code while getting digest." + bcolors.ENDC)
-          continue
-
-       digest = result.stdout.decode('utf-8').rstrip()
-
-       print(bcolors.OKBLUE + "Calculated digest for service " + bcolors.OKCYAN + eligibleService['service'] + bcolors.ENDC + bcolors.OKBLUE + " as " + bcolors.OKCYAN + digest + bcolors.ENDC)
-
-       print(bcolors.OKBLUE + "Verifying service " + bcolors.OKCYAN + eligibleService['service'] + bcolors.ENDC)
-
-       try:
-          command = ['cosign', 'verify', '--private-infrastructure ', '--key', eligibleService['key'], digest] if ignoreTlog else ['cosign', 'verify', '--key', eligibleService['key'], digest]
-
-          result = subprocess.run(command, stdout=subprocess.PIPE, check=True, capture_output=False)
-          print(result.stdout.decode('utf-8'))
-
-       except Exception:
-          print(bcolors.FAIL + "Oops! Service " + eligibleService['service'] + " failed verification." + bcolors.ENDC)
-          print(result.stdout.decode('utf-8'))
-          print("\n")
-          continue
-
-if __name__ == "__main__":
-   main(sys.argv[1:])
+if __name__ == '__main__':
+   sys.exit(main(sys.argv[1:]))
